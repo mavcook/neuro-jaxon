@@ -126,6 +126,57 @@ def block_thomas_assoc(D, Low, Up, R):
     return M_scan[:, :2, 2]    # x[k] = M_scan[k, :2, 2]
 
 
+def _mul2(A, B):
+    """A @ B per row, for [n,2,2] A and [n,2,2] or [n,2,1] B. Written out because `@` on
+    blocks this small made whole runs 2x to 8x slower on a GPU (an L4)."""
+    cols = range(B.shape[2])
+    return jnp.stack([
+        jnp.stack([A[:, 0, 0] * B[:, 0, k] + A[:, 0, 1] * B[:, 1, k] for k in cols], -1),
+        jnp.stack([A[:, 1, 0] * B[:, 0, k] + A[:, 1, 1] * B[:, 1, k] for k in cols], -1),
+    ], axis=1)
+
+
+def block_cyclic_reduction(D, Low, Up, R):
+    """Block-tridiagonal 2x2 solve without a loop over compartments.
+
+    Eliminates every other row at once, solves the half that is left the same way,
+    then fills the eliminated rows back in: about 2*log2(n) rounds instead of n loop
+    turns. For n = 221 a compiled run is 4x to 40x faster on a GPU; the price is a longer
+    compile, so jit the caller.
+
+    Same API and output as block_thomas().
+    """
+    def solve(D, Low, Up, R):
+        n = D.shape[0]
+        # Rows 0, 2, 4, ... are eliminated: divide each by its own diagonal block.
+        inv = _inv2(D[0::2])
+        low_e, up_e, r_e = _mul2(inv, Low[0::2]), _mul2(inv, Up[0::2]), _mul2(inv, R[0::2])
+        if n == 1:
+            return r_e
+
+        # Rows 1, 3, 5, ... are kept. Kept row j sits between eliminated rows j and j+1;
+        # for even n the last one has no row after it, so zeros stand in.
+        n_kept = n // 2
+        pad = lambda B: jnp.concatenate([B, jnp.zeros_like(B[:1])])
+        low_k, up_k = Low[1::2], Up[1::2]
+        low_after, up_after, r_after = (pad(B)[1:n_kept + 1] for B in (low_e, up_e, r_e))
+        x_kept = solve(
+            D[1::2] - _mul2(low_k, up_e[:n_kept]) - _mul2(up_k, low_after),
+            -_mul2(low_k, low_e[:n_kept]),
+            -_mul2(up_k, up_after),
+            R[1::2] - _mul2(low_k, r_e[:n_kept]) - _mul2(up_k, r_after),
+        )
+
+        # Eliminated row j sits between kept rows j-1 and j.
+        n_elim = n - n_kept
+        x_before = jnp.concatenate([jnp.zeros_like(x_kept[:1]), x_kept])[:n_elim]
+        x_after = pad(x_kept)[:n_elim]
+        x_elim = r_e - _mul2(low_e, x_before) - _mul2(up_e, x_after)
+        return jnp.zeros_like(R).at[0::2].set(x_elim).at[1::2].set(x_kept)
+
+    return solve(D, Low, Up, R[..., None])[..., 0]
+
+
 # ============================================================ static assembly
 def _build_static(Gi, Gp, is_node):
     """Constant matrix pieces (axial). Gi, Gp length n-1 (bond k joins comp k,k+1)."""
@@ -150,7 +201,7 @@ def _be_step(Vi, Vp, ve, ve_prev, g_eff, i_ion,
                    jnp.stack([jnp.where(is_node, 0.0, -a),
                               jnp.where(is_node, 1.0, a + c + Gp_diag)], -1)], -2)
     R = jnp.stack([b, jnp.where(is_node, ve, -b + c * ve + d)], -1)
-    X = block_thomas_assoc(D, Low, Up, R)
+    X = block_cyclic_reduction(D, Low, Up, R)
     return X[:, 0], X[:, 1]
 
 
@@ -315,16 +366,19 @@ def find_threshold(static, membrane_fn_factory, Ve_unit, pulse_mask, dt,
                    v_thresh=-30.0, lo=-1.0, hi=-0.01, tol=1e-4, v_rest=-80.0):
     """Bisection on cathodic current amplitude (mA). Ve_unit is the extracellular
     profile at -1 mA; the trial Ve = Ve_unit * (amp / -1.0). A trial 'fires' if the
-    center-node Vm crosses v_thresh. membrane_fn_factory() returns a fresh
-    (membrane_fn, state0) per trial (so gate state resets)."""
-    Ve_unit = np.asarray(Ve_unit)
+    center-node Vm crosses v_thresh. membrane_fn_factory() returns
+    (membrane_fn, state0); every trial starts from that state0."""
+    Ve_unit = jnp.asarray(Ve_unit)
+    membrane_fn, state0 = membrane_fn_factory()
+
+    @jax.jit                       # compiled once, then reused by every trial
+    def peak_vm(amp):
+        trace, _ = integrate(static, membrane_fn, state0, Ve_unit * (amp / -1.0),
+                             pulse_mask, dt, v_rest=v_rest, record="center")
+        return jnp.max(trace)
 
     def fires(amp):
-        membrane_fn, state0 = membrane_fn_factory()
-        Ve = jnp.asarray(Ve_unit * (amp / -1.0))
-        trace, _ = integrate(static, membrane_fn, state0, Ve, pulse_mask, dt,
-                             v_rest=v_rest, record="center")
-        return bool(np.max(np.asarray(trace)) > v_thresh)
+        return bool(peak_vm(amp) > v_thresh)
 
     assert fires(hi) != fires(lo), "bracket does not straddle threshold"
     fire_hi = fires(hi)

@@ -8,7 +8,8 @@ import numpy as np
 import jax.numpy as jnp
 import jax
 
-from jaxon.stim.extracellular_coupled import block_thomas, block_thomas_assoc, _inv2
+from jaxon.stim.extracellular_coupled import (
+    block_cyclic_reduction, block_thomas, block_thomas_assoc, _inv2)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -63,3 +64,12 @@ def test_block_thomas_assoc_matches_sequential():
     x_seq = np.asarray(block_thomas(D, Low, Up, R))
     x_assoc = np.asarray(block_thomas_assoc(D, Low, Up, R))
     assert np.allclose(x_seq, x_assoc, atol=1e-9), np.abs(x_seq - x_assoc).max()
+
+
+def test_block_cyclic_reduction_matches_dense_lu():
+    # Odd, even and power-of-two row counts split differently on the way down.
+    for n in (1, 2, 3, 8, 24, 221):
+        D, Low, Up, R = _random_system(n, seed=n)
+        x = np.asarray(block_cyclic_reduction(D, Low, Up, R)).reshape(-1)
+        x_ref = np.linalg.solve(_dense_from_blocks(D, Low, Up), np.asarray(R).reshape(-1))
+        assert np.allclose(x, x_ref, atol=1e-9), (n, np.abs(x - x_ref).max())

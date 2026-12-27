@@ -46,7 +46,7 @@ platform [1, 2] (29 nerves: 18 pig, 11 human), applied to a 12-contact ring cuff
 - **Principled coupled solver.** A custom backward-Euler integrator for the
   two-state (V_i, V_pax) double-cable equation — the equivalent of NEURON's
   `extracellular` mechanism, not the single-cable activating-function shortcut —
-  solved by a 2×2 block-Thomas sweep verified to 5.6×10⁻¹¹ mV against dense LU.
+  solved by 2×2 block cyclic reduction, checked against dense LU.
 - **Five model/parameterization variants.** Myelinated MRG (McIntyre–Richardson–Grill,
   original + interpolated tables) and Sweeney; unmyelinated Sundt and Rattay C-fibers,
   each hand-translated from NMODL and rate-checked to machine precision.
@@ -151,9 +151,9 @@ via the golgi platform and the underlying SPARC datasets (swine
 - **Fibers.** Each builder returns a `jaxley.Cell` plus a geometry dataclass fully
   describing the per-compartment static parameters.
 - **Coupled solver** (`stim/extracellular_coupled.py`). Backward-Euler integrator
-  for the two-state (V_i, V_pax) double-cable equation, solved by a 2×2
-  block-Thomas sweep (verified to 5.6e-11 mV vs dense LU); back-substitution via
-  `jax.lax.associative_scan` for O(log n) depth.
+  for the two-state (V_i, V_pax) double-cable equation, solved by 2×2
+  block cyclic reduction: no loop over compartments, about 2·log2(n)
+  rounds (checked against dense LU in `tests/test_coupled_solver.py`).
 - **Batching.** `stack_fiber_statics` packs N fibers into vmapped arrays;
   `batch_integrate_m_max` runs them in parallel on the GPU for the optimization loops.
 - **Optimization** (`optim/optimizer.py`), three modes: rectangular per-contact
