@@ -126,7 +126,7 @@ def block_thomas_assoc(D, Low, Up, R):
     return M_scan[:, :2, 2]    # x[k] = M_scan[k, :2, 2]
 
 
-def _mul2(left, right):
+def _mul2(left: jnp.ndarray, right: jnp.ndarray) -> jnp.ndarray:
     """left @ right per row, for [n,2,2] left and [n,2,2] or [n,2,1] right. Written out
     because `@` on blocks this small made whole runs 2x to 8x slower on a GPU (an L4)."""
     def entry(row, col):
@@ -139,7 +139,12 @@ def _mul2(left, right):
     ], axis=1)
 
 
-def block_cyclic_reduction(D, Low, Up, R):
+def block_cyclic_reduction(
+    D: jnp.ndarray,      # [n, 2, 2]
+    Low: jnp.ndarray,    # [n, 2, 2]
+    Up: jnp.ndarray,     # [n, 2, 2]
+    R: jnp.ndarray,      # [n, 2]
+) -> jnp.ndarray:        # [n, 2]
     """Block-tridiagonal 2x2 solve without a loop over compartments.
 
     Solves, for every row k:
