@@ -126,18 +126,24 @@ def block_thomas_assoc(D, Low, Up, R):
     return M_scan[:, :2, 2]    # x[k] = M_scan[k, :2, 2]
 
 
-def _mul2(A, B):
-    """A @ B per row, for [n,2,2] A and [n,2,2] or [n,2,1] B. Written out because `@` on
-    blocks this small made whole runs 2x to 8x slower on a GPU (an L4)."""
-    cols = range(B.shape[2])
+def _mul2(left, right):
+    """left @ right per row, for [n,2,2] left and [n,2,2] or [n,2,1] right. Written out
+    because `@` on blocks this small made whole runs 2x to 8x slower on a GPU (an L4)."""
+    def entry(row, col):
+        return left[:, row, 0] * right[:, 0, col] + left[:, row, 1] * right[:, 1, col]
+
+    cols = range(right.shape[2])
     return jnp.stack([
-        jnp.stack([A[:, 0, 0] * B[:, 0, k] + A[:, 0, 1] * B[:, 1, k] for k in cols], -1),
-        jnp.stack([A[:, 1, 0] * B[:, 0, k] + A[:, 1, 1] * B[:, 1, k] for k in cols], -1),
+        jnp.stack([entry(0, col) for col in cols], -1),
+        jnp.stack([entry(1, col) for col in cols], -1),
     ], axis=1)
 
 
 def block_cyclic_reduction(D, Low, Up, R):
     """Block-tridiagonal 2x2 solve without a loop over compartments.
+
+    Solves, for every row k:
+        Low[k] @ x[k-1] + D[k] @ x[k] + Up[k] @ x[k+1] = R[k]
 
     Eliminates every other row at once, solves the half that is left the same way,
     then fills the eliminated rows back in: about 2*log2(n) rounds instead of n loop
@@ -148,30 +154,43 @@ def block_cyclic_reduction(D, Low, Up, R):
     """
     def solve(D, Low, Up, R):
         n = D.shape[0]
-        # Rows 0, 2, 4, ... are eliminated: divide each by its own diagonal block.
-        inv = _inv2(D[0::2])
-        low_e, up_e, r_e = _mul2(inv, Low[0::2]), _mul2(inv, Up[0::2]), _mul2(inv, R[0::2])
-        if n == 1:
-            return r_e
-
-        # Rows 1, 3, 5, ... are kept. Kept row j sits between eliminated rows j and j+1;
-        # for even n the last one has no row after it, so zeros stand in.
         n_kept = n // 2
-        pad = lambda B: jnp.concatenate([B, jnp.zeros_like(B[:1])])
-        low_k, up_k = Low[1::2], Up[1::2]
-        low_after, up_after, r_after = (pad(B)[1:n_kept + 1] for B in (low_e, up_e, r_e))
+        n_elim = n - n_kept
+
+        invD     = _inv2(D[0::2])
+        Low_elim = _mul2(invD, Low[0::2])
+        Up_elim  = _mul2(invD, Up[0::2])
+        R_elim   = _mul2(invD, R[0::2])
+        if n == 1:
+            return R_elim
+
+        # Kept row j sits between eliminated rows j (_prev) and j+1 (_next).
+        # For even n the last kept row has no row after it, so zeros stand in.
+        add_zero_row = lambda rows: jnp.concatenate([rows, jnp.zeros_like(rows[:1])])
+
+        Low_kept = Low[1::2]
+        Up_kept  = Up[1::2]
+
+        Low_next = add_zero_row(Low_elim)[1:n_kept + 1]
+        Up_next  = add_zero_row(Up_elim)[1:n_kept + 1]
+        R_next   = add_zero_row(R_elim)[1:n_kept + 1]
+
+        Low_prev = Low_elim[:n_kept]
+        Up_prev  = Up_elim[:n_kept]
+        R_prev   = R_elim[:n_kept]
+
         x_kept = solve(
-            D[1::2] - _mul2(low_k, up_e[:n_kept]) - _mul2(up_k, low_after),
-            -_mul2(low_k, low_e[:n_kept]),
-            -_mul2(up_k, up_after),
-            R[1::2] - _mul2(low_k, r_e[:n_kept]) - _mul2(up_k, r_after),
+            D=D[1::2] - _mul2(Low_kept, Up_prev) - _mul2(Up_kept, Low_next),
+            Low=-_mul2(Low_kept, Low_prev),
+            Up=-_mul2(Up_kept, Up_next),
+            R=R[1::2] - _mul2(Low_kept, R_prev) - _mul2(Up_kept, R_next),
         )
 
-        # Eliminated row j sits between kept rows j-1 and j.
-        n_elim = n - n_kept
-        x_before = jnp.concatenate([jnp.zeros_like(x_kept[:1]), x_kept])[:n_elim]
-        x_after = pad(x_kept)[:n_elim]
-        x_elim = r_e - _mul2(low_e, x_before) - _mul2(up_e, x_after)
+        # Eliminated row j sits between kept rows j-1 (_prev) and j (_next).
+        x_prev = jnp.concatenate([jnp.zeros_like(x_kept[:1]), x_kept])[:n_elim]
+        x_next = add_zero_row(x_kept)[:n_elim]
+        x_elim = R_elim - _mul2(Low_elim, x_prev) - _mul2(Up_elim, x_next)
+
         return jnp.zeros_like(R).at[0::2].set(x_elim).at[1::2].set(x_kept)
 
     return solve(D, Low, Up, R[..., None])[..., 0]
